@@ -14,11 +14,14 @@ lipo -create -output build/ClaudeCodexBar.app/Contents/MacOS/ClaudeCodexBar buil
 cp Info.plist build/ClaudeCodexBar.app/Contents/
 codesign --force --sign - build/ClaudeCodexBar.app
 
+# Keep Mac Awake survives the restart: the running app has a caffeinate child while it is on.
+awake=""
+if old=$(pgrep -x ClaudeCodexBar | head -n 1) && [ -n "$old" ] && pgrep -P "$old" -x caffeinate >/dev/null; then awake="--keep-awake"; fi
 pkill -x ClaudeCodexBar || true
 mkdir -p ~/Applications
 rm -rf ~/Applications/ClaudeCodexBar.app
 cp -R build/ClaudeCodexBar.app ~/Applications/
-open ~/Applications/ClaudeCodexBar.app
+open ~/Applications/ClaudeCodexBar.app --args $awake
 echo "Installed and started ~/Applications/ClaudeCodexBar.app"
 
 # Disk image to share: the app next to an Applications shortcut to drag it onto.
