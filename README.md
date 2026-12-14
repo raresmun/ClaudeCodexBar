@@ -4,7 +4,7 @@
 
 Easy to use and simple Claude and Codex usage bar for macOS.
 
-ClaudeCodexBar shows how much of your **weekly** Claude Code and Codex limits you've used, right in the menu bar. Click it to see your 5-hour session limit too. It refreshes every 5 minutes, and it can keep your Mac awake with one click.
+ClaudeCodexBar shows how much of your **weekly** Claude Code and Codex limits you've used, right in the menu bar, next to your Mac's CPU temperature and memory use. Click it to see your 5-hour session limit too. It refreshes every 5 minutes, warns you as you get close to a limit, and can keep your Mac awake with one click.
 
 <img src="docs/menubar.png" width="266" alt="ClaudeCodexBar in the menu bar: the Claude logo with 42% and the OpenAI logo with 17%">
 
@@ -18,7 +18,7 @@ ClaudeCodexBar shows how much of your **weekly** Claude Code and Codex limits yo
 2. Open ClaudeCodexBar. The first time, macOS says it can't verify the app, because the app isn't notarized by Apple. You only need to get past this once:
    - **macOS 15 or later:** click **Done**, go to **System Settings → Privacy & Security**, scroll down, click **Open Anyway** and confirm.
    - **macOS 13–14:** right-click the app and choose **Open**.
-3. Look for the Claude and OpenAI logos in the menu bar, each with a percentage next to it. The numbers appear within a few seconds.
+3. Look for the Claude and OpenAI logos in the menu bar, each with a percentage next to it, followed by the CPU temperature and the memory in use. The usage numbers appear within a few seconds.
 
 If you don't see it, your menu bar is probably full. If your Mac has an arrow that reveals hidden menu bar items, click it, then hold ⌘ and drag ClaudeCodexBar to a visible spot. Otherwise it may be hidden behind the notch, so make room by removing other icons.
 
@@ -40,9 +40,27 @@ The menu bar shows the percentage of each weekly limit you've used. Click it for
 
 - a card for each tool with its logo, the weekly percentage and a countdown to the reset
 - the 5-hour session limit in its own panel with a bar and countdown: always for Claude, and for Codex when your plan has one
+- a weekly limit for a single model, such as Fable, in its own panel when Claude reports one. The menu bar shows the overall weekly limit
 - bars that go from green to yellow, orange and red as you get close to the limit
+- Claude's number in Claude's orange in the menu bar, and either number in red from 90%
+- a `?` after a number in the menu bar when it may be out of date, because the last check failed or the reading is over half an hour old
+- a notification when a weekly or 5-hour limit passes 80% and 95%. macOS asks once whether to allow notifications, and you can change your answer in **System Settings → Notifications**
 - a warning on the card if the last check failed (the last good number stays)
-- **Refresh Now** (⌘R), **Keep Mac Awake**, **Open at Login** and **Quit** (⌘Q)
+- a **Memory** card with how much memory is in use, the five apps using the most of it, and the CPU temperature
+- **Refresh Now** (⌘R), **Keep Mac Awake**, **Show in Menu Bar**, **Open at Login** and **Quit** (⌘Q)
+
+## Temperature and memory
+
+After the two usage numbers, the menu bar shows two readings from the Mac itself, updated every 5 seconds:
+
+- the temperature of the hottest CPU core, in °C
+- the share of memory in use, next to a memory chip icon. It counts app memory, wired and compressed memory, and leaves out files the system only caches
+
+The temperature turns red from 95° and the memory figure from 90%. The temperature needs a Mac with Apple silicon; on an Intel Mac only the memory figure appears.
+
+Click the menu bar item for the **Memory** card. It lists the five apps using the most memory, with an app's helper processes counted toward the app. Processes that belong to macOS itself or to another user can't be read, so they aren't in the list.
+
+To hide any of the four numbers, switch it off under **Show in Menu Bar**. With temperature and memory both hidden, ClaudeCodexBar only wakes up once a minute.
 
 ## Keep your Mac awake
 
@@ -52,19 +70,37 @@ It's off whenever ClaudeCodexBar starts, and it stops by itself if ClaudeCodexBa
 
 ## How it works
 
-There's no login and nothing to set up. ClaudeCodexBar never sees your passwords, tokens or API keys. Every 5 minutes it asks the `claude` and `codex` tools already on your Mac, and they answer using their own saved login. These are the same numbers you see with `/usage` in Claude Code and `/status` in Codex.
+There's no login and nothing to set up. ClaudeCodexBar doesn't use your passwords, tokens or API keys. Every 5 minutes it asks the `claude` and `codex` tools already on your Mac, and they answer using their own saved login. These are the same numbers you see with `/usage` in Claude Code and `/status` in Codex.
 
 - **Claude:** starts `claude` in the background in its stream-JSON mode, sends a `get_usage` control request and reads `rate_limits.seven_day` (weekly) and `rate_limits.five_hour` (5-hour session).
 - **Codex:** starts `codex app-server`, calls `account/rateLimits/read` and uses the limit that is 7 days (10,080 minutes) long and, when there is one, the 5-hour (300-minute) limit.
 
 Both programs quit as soon as they've answered.
 
+### Two Claude accounts
+
+The Claude desktop app can be signed in to a different account than the `claude` tool. ClaudeCodexBar follows the account Claude desktop is on, so the number matches the usage view there and changes with it when you switch accounts.
+
+- If `claude` has a login for that account, ClaudeCodexBar asks that login as described above. You get the 5-hour session, limits for single models and reset countdowns.
+- If it doesn't, ClaudeCodexBar shows what the desktop app recorded in its usage history (`~/Library/Application Support/Claude/plan-usage-history.json`), which is the weekly percentage only. The card says **From Claude desktop** and when that entry was recorded.
+- Without Claude desktop, it asks your normal `claude` login.
+
+`claude` can keep one login per account, each in its own folder, and your normal login is the first. To add your other account, start `claude` once with a second folder and sign in there with `/login`:
+
+```bash
+CLAUDE_CONFIG_DIR=~/.claude-second claude
+```
+
+Any folder named `~/.claude-` followed by a name works. ClaudeCodexBar finds these logins by itself. From each one's `.claude.json` it reads only the organization ID, to tell which account the login is for.
+
 ## Privacy and resources
 
 - **Uses no tokens.** A check is a status request, not a prompt. Claude Code reports $0 and zero tokens for it, and Codex never starts a conversation.
 - **Sends nothing anywhere else.** ClaudeCodexBar makes no network connections itself. Only `claude` and `codex` contact Anthropic and OpenAI, as they do whenever you use them.
+- **Reads a few local files, and changes none.** The Claude desktop app's usage history, and the `.claude.json` of each `claude` login, from which it uses only the organization ID.
+- **Reads the Mac's own readings.** The CPU temperature, the memory in use and, when you open the menu, the names and memory use of your running apps. None of it is stored or sent anywhere.
 - **Leaves your setup alone.** The Claude check saves no session, doesn't start your hooks, plugins or MCP servers, and turns off Claude Code's update checks and telemetry for that run. Codex updates its own logs and caches, as it does every time it starts.
-- **Light.** About 20 MB of memory. Each check briefly runs `claude` (about 200 MB) and `codex` (about 80 MB), usually for 1–3 seconds.
+- **Light.** About 15 MB of memory until you first open the menu, and about 25 MB after that. Each usage check briefly runs `codex` (about 80 MB) and, unless the number comes from Claude desktop, `claude` (about 200 MB), usually for 1–3 seconds. Everything stops while the display is asleep.
 
 ## Build from source
 
@@ -76,14 +112,21 @@ cd ClaudeCodexBar
 ./build.sh
 ```
 
-`build.sh` builds a universal app (Apple silicon and Intel, macOS 13 or later), installs it to `~/Applications`, starts it and creates `ClaudeCodexBar.dmg`. All the code is in one file, [`ClaudeCodexBar.swift`](ClaudeCodexBar.swift), and the two logos are in [`icons`](icons).
+`build.sh` builds a universal app (Apple silicon and Intel, macOS 13 or later), installs it to `~/Applications`, starts it and creates `ClaudeCodexBar.dmg`. If ClaudeCodexBar was running and keeping your Mac awake, the new copy starts that way too. All the code is in one file, [`ClaudeCodexBar.swift`](ClaudeCodexBar.swift), and the two logos are in [`icons`](icons).
 
 ## Limitations
 
 - It relies on a Claude Code control request that isn't a public API and on Codex's experimental app server. An update to either tool could break it. If that happens, the menu shows the error and keeps the last good number.
 - If Claude Code can't reach Anthropic during a check (for example while you're offline), it answers with its last saved reading, up to an hour old, without reporting an error. The number catches up at the next check that gets through.
 - Codex reports a 5-hour limit only on some plans and at some times. When it doesn't, the Codex card shows just the weekly limit.
+- An account that `claude` has no login for (see [Two Claude accounts](#two-claude-accounts)) comes with less detail, because the desktop app's usage history is an internal file with percentages only:
+  - There are no reset times, so the card shows no countdown.
+  - Limits for a single model, such as Fable, aren't in the file, so they only appear when the numbers come from `claude`.
+  - The 5-hour limit appears only when the desktop app has recorded one.
+  - Claude desktop stops updating the file some time after you last looked at your usage there (about a day, when this was written). The number then gets a `?` in the menu bar until you check your usage in Claude desktop again.
+  - An update to Claude desktop could change the file. If ClaudeCodexBar can't read it, it asks `claude` instead.
 - It doesn't show per-model weekly limits.
+- The CPU temperature comes from the Mac's sensor chip (SMC), whose sensor names aren't documented and differ between Macs. ClaudeCodexBar finds the CPU core sensors by their names when it starts. It was checked on one Mac with an M5 chip; on a Mac where it finds none, it leaves the temperature out.
 - The app isn't notarized, so macOS asks you to approve it once (see [Install](#install)).
 
 ## License
