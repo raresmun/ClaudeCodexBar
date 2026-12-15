@@ -39,13 +39,13 @@ The menu bar shows the percentage of each weekly limit you've used. Click it for
 <img src="docs/dropdown.png" width="290" alt="The ClaudeCodexBar menu: a Claude card at 78% weekly with a 5-hour session at 23%, and a Codex card at 31% weekly, each with a countdown to its reset">
 
 - a card for each tool with its logo, the weekly percentage and a countdown to the reset
-- the 5-hour session limit in its own panel with a bar and countdown: always for Claude, and for Codex when your plan has one
+- a panel for the 5-hour session limit when the plan reports it
 - a weekly limit for a single model, such as Fable, in its own panel when Claude reports one. The menu bar shows the overall weekly limit
 - bars that go from green to yellow, orange and red as you get close to the limit
 - Claude's number in Claude's orange in the menu bar, and either number in red from 90%
 - a `?` after a number in the menu bar when it may be out of date, because the last check failed or the reading is over half an hour old
 - a notification when a weekly or 5-hour limit passes 80% and 95%. macOS asks once whether to allow notifications, and you can change your answer in **System Settings → Notifications**
-- a warning on the card if the last check failed (the last good number stays)
+- a warning on the card if the last check failed. The bar clears the previous percentage when it has no reading for the active Desktop account
 - a **Memory** card with how much memory is in use, the five apps using the most of it, and the CPU temperature
 - **Refresh Now** (⌘R), **Keep Mac Awake**, **Show in Menu Bar**, **Open at Login** and **Quit** (⌘Q)
 
@@ -82,7 +82,7 @@ Both programs quit as soon as they've answered.
 The Claude desktop app can be signed in to a different account than the `claude` tool. ClaudeCodexBar follows the account Claude desktop is on, so the number matches the usage view there and changes with it when you switch accounts.
 
 - If `claude` has a login for that account, ClaudeCodexBar asks that login as described above. You get the 5-hour session, limits for single models and reset countdowns.
-- If it doesn't, ClaudeCodexBar shows what the desktop app recorded in its usage history (`~/Library/Application Support/Claude/plan-usage-history.json`), which is the weekly percentage only. The card says **From Claude desktop** and when that entry was recorded.
+- Otherwise, the bar compares the account’s saved sidebar usage with its menu bar history. It shows the newer reading and its original measurement time. The sidebar can supply reset times and per-model limits even while Claude’s own menu bar history is paused. The **Checked** time at the bottom tells you when the bar last looked for updates.
 - Without Claude desktop, it asks your normal `claude` login.
 
 `claude` can keep one login per account, each in its own folder, and your normal login is the first. To add your other account, start `claude` once with a second folder and sign in there with `/login`:
@@ -97,7 +97,7 @@ Any folder named `~/.claude-` followed by a name works. ClaudeCodexBar finds the
 
 - **Uses no tokens.** A check is a status request, not a prompt. Claude Code reports $0 and zero tokens for it, and Codex never starts a conversation.
 - **Sends nothing anywhere else.** ClaudeCodexBar makes no network connections itself. Only `claude` and `codex` contact Anthropic and OpenAI, as they do whenever you use them.
-- **Reads a few local files, and changes none.** The Claude desktop app's usage history, and the `.claude.json` of each `claude` login, from which it uses only the organization ID.
+- **Reads local usage data.** Under `~/Library/Application Support/Claude`, the bar uses the active organization ID in `config.json`, the samples in `plan-usage-history.json`, and the usage responses for that organization in `Cache/Cache_Data`. It computes the exact filenames from known usage URLs. It never searches through other cached pages or uses cookies. It also reads the organization ID from each Claude Code profile.
 - **Reads the Mac's own readings.** The CPU temperature, the memory in use and, when you open the menu, the names and memory use of your running apps. None of it is stored or sent anywhere.
 - **Leaves your setup alone.** The Claude check saves no session, doesn't start your hooks, plugins or MCP servers, and turns off Claude Code's update checks and telemetry for that run. Codex updates its own logs and caches, as it does every time it starts.
 - **Light.** About 15 MB of memory until you first open the menu, and about 25 MB after that. Each usage check briefly runs `codex` (about 80 MB) and, unless the number comes from Claude desktop, `claude` (about 200 MB), usually for 1–3 seconds. Everything stops while the display is asleep.
@@ -114,18 +114,15 @@ cd ClaudeCodexBar
 
 `build.sh` builds a universal app (Apple silicon and Intel, macOS 13 or later), installs it to `~/Applications`, starts it and creates `ClaudeCodexBar.dmg`. If ClaudeCodexBar was running and keeping your Mac awake, the new copy starts that way too. All the code is in one file, [`ClaudeCodexBar.swift`](ClaudeCodexBar.swift), and the two logos are in [`icons`](icons).
 
+Run `./Tests/run.sh` to check Desktop account selection, cache decoding, freshness and fallback with synthetic data.
+
 ## Limitations
 
 - It relies on a Claude Code control request that isn't a public API and on Codex's experimental app server. An update to either tool could break it. If that happens, the menu shows the error and keeps the last good number.
 - If Claude Code can't reach Anthropic during a check (for example while you're offline), it answers with its last saved reading, up to an hour old, without reporting an error. The number catches up at the next check that gets through.
 - Codex reports a 5-hour limit only on some plans and at some times. When it doesn't, the Codex card shows just the weekly limit.
-- An account that `claude` has no login for (see [Two Claude accounts](#two-claude-accounts)) comes with less detail, because the desktop app's usage history is an internal file with percentages only:
-  - There are no reset times, so the card shows no countdown.
-  - Limits for a single model, such as Fable, aren't in the file, so they only appear when the numbers come from `claude`.
-  - The 5-hour limit appears only when the desktop app has recorded one.
-  - Claude desktop stops updating the file some time after you last looked at your usage there (about a day, when this was written). The number then gets a `?` in the menu bar until you check your usage in Claude desktop again.
-  - An update to Claude desktop could change the file. If ClaudeCodexBar can't read it, it asks `claude` instead.
-- It doesn't show per-model weekly limits.
+- Without a matching CLI login, **Refresh Now** rereads the data Claude Desktop has saved. If a `?` appears, bring Claude Desktop forward and check its usage. Right-clicking Claude’s own menu bar icon also resumes its usage history. Then choose **Refresh Now** in ClaudeCodexBar.
+- Claude Desktop can change its internal cache format or stop saving responses. The bar supports plain JSON, Brotli and, with the Homebrew `zstd` library installed, Zstandard. When an entry cannot be read, the bar can still use the desktop history for that organization. History has percentages only, so reset times and per-model limits may be unavailable.
 - The CPU temperature comes from the Mac's sensor chip (SMC), whose sensor names aren't documented and differ between Macs. ClaudeCodexBar finds the CPU core sensors by their names when it starts. It was checked on one Mac with an M5 chip; on a Mac where it finds none, it leaves the temperature out.
 - The app isn't notarized, so macOS asks you to approve it once (see [Install](#install)).
 

@@ -3,11 +3,17 @@
 // It asks the official `claude` and `codex` CLIs (which handle their own sign-in) every 5 minutes. When the Claude
 // desktop app is signed in to a different account than the CLI, it shows that account from the desktop app's record.
 import AppKit
+import Compression
+import CryptoKit
 import IOKit
 import ServiceManagement
 import UserNotifications
+import zlib
 
-struct Failure: Error { let message: String }
+struct Failure: Error {
+    let message: String
+    var discardPrevious = false
+}
 
 struct Window {
     let percent: Int
@@ -121,9 +127,18 @@ typealias ClaudeLogin = (folder: String?, organization: String)
 func fetchClaude() throws -> Reading {
     let logins = claudeLogins(), normal = logins.first { $0.folder == nil }
     guard let desktop = claudeDesktop() else { return try askClaude(normal) }
-    if let login = logins.first(where: { $0.organization == desktop.organization }) { return try askClaude(login) }
-    if let reading = desktop.reading { return reading }
-    return try askClaude(normal)
+    if let login = logins.first(where: { $0.organization == desktop.organization }) {
+        do { return try askClaude(login) }
+        catch {
+            if let reading = desktop.reading { return reading }
+            throw Failure(message: (error as? Failure)?.message ?? error.localizedDescription, discardPrevious: true)
+        }
+    }
+    // Never substitute another account's percentage, even briefly during an account switch.
+    guard let reading = desktop.reading else {
+        throw Failure(message: "Open Claude’s menu bar icon to load this account’s weekly usage.", discardPrevious: true)
+    }
+    return reading
 }
 
 /// The CLI's logins: the normal one, and one for every folder ~/.claude-<name> that holds another, made by running
@@ -136,7 +151,7 @@ func claudeLogins() -> [ClaudeLogin] {
         guard let data = FileManager.default.contents(atPath: folder.map { $0 + "/.claude.json" } ?? home + "/.claude.json"),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let organization = (json["oauthAccount"] as? [String: Any])?["organizationUuid"] as? String else { return nil }
-        return (folder, organization)
+        return (folder, organization.lowercased())
     }
 }
 
@@ -153,46 +168,162 @@ func askClaude(_ login: ClaudeLogin?) throws -> Reading {
     guard let usage = response["response"] as? [String: Any] else {
         throw Failure(message: response["error"] as? String ?? "unexpected reply from claude")
     }
-    let limits = usage["rate_limits"] as? [String: Any]
-    guard let week = claudeWindow(limits?["seven_day"]) else {
+    guard let limits = usage["rate_limits"] as? [String: Any],
+          let reading = claudeReading(limits, account: login?.organization) else {
         throw Failure(message: "no weekly limit reported (is claude signed in to a Claude plan?)")
+    }
+    return reading
+}
+
+/// Desktop and the CLI report the same limits. Keep Desktop's original response time across checks.
+func claudeReading(_ limits: [String: Any], account: String?, measuredAt: Date? = nil, now: Date = Date()) -> Reading? {
+    guard let week = claudeWindow(limits["seven_day"]) else { return nil }
+    var session = claudeWindow(limits["five_hour"])
+    if let at = measuredAt {
+        let age = now.timeIntervalSince(at)
+        guard age >= 0, age < 7 * 86400 else { return nil }
+        if age >= 5 * 3600 || (session?.resetsAt ?? .distantFuture) <= now { session = nil }
     }
     // Next to the overall limits there is a list with every limit, where one for a single model looks like
     // {"kind": "weekly_scoped", "percent": 13, "resets_at": "...", "scope": {"model": {"display_name": "Fable"}}}.
-    let models = (limits?["limits"] as? [[String: Any]] ?? []).compactMap { limit -> (name: String, week: Window)? in
-        guard limit["kind"] as? String == "weekly_scoped", let used = limit["percent"] as? Double,
+    let models = (limits["limits"] as? [[String: Any]] ?? []).compactMap { limit -> (name: String, week: Window)? in
+        guard limit["kind"] as? String == "weekly_scoped", let used = claudePercent(limit["percent"]),
               let model = (limit["scope"] as? [String: Any])?["model"] as? [String: Any],
               let name = model["display_name"] as? String else { return nil }
-        return (name, Window(percent: Int(used.rounded()), resetsAt: parseISODate(limit["resets_at"] as? String)))
+        let reset = parseISODate(limit["resets_at"] as? String)
+        guard measuredAt == nil || (reset ?? .distantFuture) > now else { return nil }
+        return (name, Window(percent: used, resetsAt: reset))
     }
-    return Reading(week: week, session: claudeWindow(limits?["five_hour"]), account: login?.organization, models: models)
+    return Reading(week: week, session: session, at: measuredAt ?? now, account: account,
+                   fromDesktop: measuredAt != nil, models: models)
+}
+
+func claudePercent(_ value: Any?) -> Int? {
+    guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
+          number.doubleValue >= 0 else { return nil }
+    return Int(exactly: number.doubleValue.rounded())
 }
 
 /// Claude reports each limit as {"utilization": 88, "resets_at": "2026-10-01T22:59:59.579+00:00"}.
 func claudeWindow(_ value: Any?) -> Window? {
-    guard let limit = value as? [String: Any], let used = limit["utilization"] as? Double else { return nil }
-    return Window(percent: Int(used.rounded()), resetsAt: parseISODate(limit["resets_at"] as? String))
+    guard let limit = value as? [String: Any], let used = claudePercent(limit["utilization"]) else { return nil }
+    return Window(percent: used, resetsAt: parseISODate(limit["resets_at"] as? String))
 }
 
-/// The account the Claude desktop app is on and what it recorded for it. The desktop app keeps a history of its
-/// account's usage: {"samples": [{"t": <unix ms>, "org": "<id>", "u": {"sd": <weekly %>, "fh": <5-hour %>}}]}, with
-/// percentages only: no reset times and no limits for a single model. Nil without Claude desktop or when its newest
-/// entry is over a week old, and `reading` is nil when that entry has no weekly figure.
-func claudeDesktop() -> (organization: String, reading: Reading?)? {
-    guard let data = FileManager.default.contents(atPath: home + "/Library/Application Support/Claude/plan-usage-history.json"),
-          let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-          let samples = json["samples"] as? [[String: Any]],
-          let newest = samples.max(by: { ($0["t"] as? Double ?? 0) < ($1["t"] as? Double ?? 0) }),
-          let millis = newest["t"] as? Double, let usage = newest["u"] as? [String: Any],
-          let organization = newest["org"] as? String else { return nil }
-    let at = Date(timeIntervalSince1970: millis / 1000), age = Date().timeIntervalSince(at)
-    // A reading older than its own window has reset since, so it says nothing about now.
-    guard age < 7 * 24 * 3600 else { return nil }
-    guard let week = usage["sd"] as? Double else { return (organization, nil) }
-    let session = age < 5 * 3600 ? usage["fh"] as? Double : nil
-    return (organization, Reading(week: Window(percent: Int(week.rounded()), resetsAt: nil),
-                                  session: session.map { Window(percent: Int($0.rounded()), resetsAt: nil) },
-                                  at: at, account: organization, fromDesktop: true))
+/// The tray stops writing history when it hasn't been opened recently. The sidebar can still be
+/// updating independently. Look up only the active organization's usage entries, never scan the cache.
+func desktopUsageCache(directory: URL, organization: String, now: Date, history: Reading? = nil) -> Reading? {
+    guard UUID(uuidString: organization) != nil else { return history }
+    let base = "1/0/https://claude.ai/api/organizations/\(organization)/usage"
+    let queries = ["?via=plan&pace=1", "?cedar_ember=1&skip_spend=1", "", "?skip_spend=1"]
+    let responses = queries.compactMap { query -> Reading? in
+        let key = Data((base + query).utf8)
+        // Chromium Simple Cache names are the first 8 bytes of the SHA-1 digest, little-endian.
+        let name = Insecure.SHA1.hash(data: key).prefix(8).reversed().map { String(format: "%02x", $0) }.joined() + "_0"
+        guard let file = try? FileHandle(forReadingFrom: directory.appendingPathComponent(name)) else { return nil }
+        defer { try? file.close() }
+        guard let bytes = try? file.read(upToCount: 256 * 1024), bytes.count < 256 * 1024,
+              let (limits, at) = cachedUsageResponse(bytes, key: key) else { return nil }
+        return claudeReading(limits, account: organization, measuredAt: at, now: now)
+    }
+    // History has no reset times. Once a response confirms a reset, older samples from either
+    // source belong to the previous week, even when they were written less than seven days ago.
+    let reset = responses.compactMap { $0.week.resetsAt }.filter { $0 <= now }.max() ?? .distantPast
+    var newest = responses.filter { $0.at >= reset && ($0.week.resetsAt ?? .distantFuture) > now }.max { $0.at < $1.at }
+    if let history, history.at >= reset, history.at > (newest?.at ?? .distantPast) { newest = history }
+    return newest
+}
+
+/// Simple Cache v5: header, key, body, footer, response metadata, SHA256(key), footer.
+/// Verify both streams so a partial write or a different cache format is simply a cache miss.
+private func cachedUsageResponse(_ data: Data, key: Data) -> ([String: Any], Date)? {
+    let start = 24 + key.count, end = data.count - 24
+    guard end > start + 24 + 32 else { return nil }
+    func word(_ offset: Int) -> Int {
+        Int(data.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: offset, as: UInt32.self) }.littleEndian)
+    }
+    func magic(_ offset: Int) -> UInt64 {
+        data.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: offset, as: UInt64.self) }.littleEndian
+    }
+    func valid(_ stream: Data, footer: Int, flags: Int) -> Bool {
+        guard magic(footer) == 0xf4fa6f45970d41d8, word(footer + 8) == flags else { return false }
+        let crc = stream.withUnsafeBytes { crc32(0, $0.bindMemory(to: Bytef.self).baseAddress, uInt($0.count)) }
+        return crc == word(footer + 12)
+    }
+    guard magic(0) == 0xfcfb6d1ba7725c30, word(8) == 5, word(12) == key.count,
+          data[24..<start] == key, data[(end - 32)..<end].elementsEqual(SHA256.hash(data: key)) else { return nil }
+    let metaStart = end - 32 - word(end + 16), bodyEnd = metaStart - 24
+    guard bodyEnd > start else { return nil }
+    let metadata = data[metaStart..<(end - 32)], body = data[start..<bodyEnd]
+    guard valid(metadata, footer: end, flags: 3), valid(body, footer: bodyEnd, flags: 1) else { return nil }
+
+    // Use the server's timestamp. A cache hit or a file copied today isn't a new measurement.
+    let fields = metadata.split(separator: 0)
+    func header(_ name: String) -> String? {
+        guard let field = fields.first(where: { $0.starts(with: name.utf8) }) else { return nil }
+        return String(decoding: field.dropFirst(name.utf8.count), as: UTF8.self).trimmingCharacters(in: .whitespaces)
+    }
+    let format = DateFormatter()
+    format.locale = Locale(identifier: "en_US_POSIX")
+    format.timeZone = TimeZone(secondsFromGMT: 0)
+    format.dateFormat = "EEE, dd MMM yyyy HH:mm:ss 'GMT'"
+    guard let date = header("date:"), let at = format.date(from: date),
+          let decoded = usageBody(body, encoding: header("content-encoding:")),
+          let json = try? JSONSerialization.jsonObject(with: decoded) as? [String: Any] else { return nil }
+    return (json, at)
+}
+
+/// Desktop normally stores zstd. Use the local Homebrew library when available. Bound the decoded
+/// size and fall back to history for an unavailable decoder, an unknown encoding or invalid data.
+private func usageBody(_ body: Data, encoding: String?) -> Data? {
+    guard let encoding, encoding != "identity" else { return body }
+    var buffer = [UInt8](repeating: 0, count: 128 * 1024)
+    let count = body.withUnsafeBytes { source -> Int in
+        guard let input = source.bindMemory(to: UInt8.self).baseAddress else { return 0 }
+        if encoding == "br" {
+            return compression_decode_buffer(&buffer, buffer.count, input, source.count, nil, COMPRESSION_BROTLI)
+        }
+        guard encoding == "zstd" else { return 0 }
+        typealias Decode = @convention(c) (UnsafeMutableRawPointer, Int, UnsafeRawPointer, Int) -> Int
+        guard let library = dlopen("/opt/homebrew/lib/libzstd.1.dylib", RTLD_LOCAL | RTLD_LAZY)
+                         ?? dlopen("/usr/local/lib/libzstd.1.dylib", RTLD_LOCAL | RTLD_LAZY) else { return 0 }
+        defer { dlclose(library) }
+        guard let symbol = dlsym(library, "ZSTD_decompress") else { return 0 }
+        let decode = unsafeBitCast(symbol, to: Decode.self)
+        return decode(&buffer, buffer.count, input, source.count)
+    }
+    guard count > 0, count < buffer.count else { return nil }
+    return Data(buffer.prefix(count))
+}
+
+/// Use the active organization even if the tray's last sample predates an account switch.
+/// Older Desktop versions without lastActiveOrgUuid can identify the account from recent history.
+func claudeDesktop(directory: URL = URL(fileURLWithPath: home + "/Library/Application Support/Claude"),
+                   now: Date = Date()) -> (organization: String, reading: Reading?)? {
+    func json(_ name: String) -> [String: Any]? {
+        guard let data = try? Data(contentsOf: directory.appendingPathComponent(name)) else { return nil }
+        return try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+    }
+    let active = (json("config.json")?["lastActiveOrgUuid"] as? String)?.lowercased()
+    let samples = json("plan-usage-history.json")?["samples"] as? [[String: Any]] ?? []
+    let recent = samples.compactMap { sample -> (org: String, at: Date, usage: [String: Any])? in
+        guard let org = (sample["org"] as? String)?.lowercased(), !org.isEmpty,
+              let millis = sample["t"] as? Double else { return nil }
+        let at = Date(timeIntervalSince1970: millis / 1000), age = now.timeIntervalSince(at)
+        guard age >= 0, age < 7 * 86400 else { return nil }
+        return (org, at, sample["u"] as? [String: Any] ?? [:])
+    }
+    // A sample with only a session limit still identifies the account that produced it.
+    guard let org = active ?? recent.max(by: { $0.at < $1.at })?.org else { return nil }
+    let history = recent.compactMap { sample -> Reading? in
+        guard sample.org == org, let week = claudePercent(sample.usage["sd"]) else { return nil }
+        let session = now.timeIntervalSince(sample.at) < 5 * 3600 ? claudePercent(sample.usage["fh"]) : nil
+        return Reading(week: Window(percent: week, resetsAt: nil),
+                       session: session.map { Window(percent: $0, resetsAt: nil) },
+                       at: sample.at, account: org, fromDesktop: true)
+    }.max { $0.at < $1.at }
+    return (org, desktopUsageCache(directory: directory.appendingPathComponent("Cache/Cache_Data"),
+                                   organization: org, now: now, history: history))
 }
 
 func fetchCodex() throws -> Reading {
@@ -541,10 +672,11 @@ func usageCard(_ source: Source) -> NSView {
     var rows = [heading(logo, source.name, "Weekly limit", week.map { "\($0.percent)%" } ?? "–"), levelBar(week?.percent ?? 0, height: 6)]
     if let resets = week?.resetsAt {
         rows.append(label("Resets in \(countdown(to: resets)) · \(resetFormat.string(from: resets))", font(11)))
-    } else if let reading = source.reading, reading.fromDesktop {
-        rows.append(label("From Claude desktop · as of \(asOf(reading.at))", font(11)))
+    }
+    if let reading = source.reading, reading.fromDesktop {
+        rows.append(label("Claude Desktop · as of \(asOf(reading.at))", font(11)))
         if source.stale {
-            rows.append(label("Check your usage in Claude desktop to refresh it.", font(11), wrapAt: menuWidth - 28))
+            rows.append(label("Right-click Claude’s own menu bar icon to refresh usage, then choose Refresh Now here.", font(11), wrapAt: menuWidth - 28))
         }
     } else if source.reading == nil && source.error == nil {
         rows.append(label("Checking…", font(11)))
@@ -682,6 +814,7 @@ final class ClaudeCodexBar: NSObject, NSApplicationDelegate, NSMenuDelegate {
                         source.reading = reading
                         source.error = nil
                     case .failure(let error):
+                        if (error as? Failure)?.discardPrevious == true { source.reading = nil }
                         source.error = (error as? Failure)?.message ?? error.localizedDescription
                     }
                     self.renderBar()
@@ -723,8 +856,8 @@ final class ClaudeCodexBar: NSObject, NSApplicationDelegate, NSMenuDelegate {
         for source in sources {
             menu.addItem(menuItem(usageCard(source)))
         }
-        if let updated = sources.compactMap({ $0.reading?.at }).max() {
-            menu.addItem(menuItem(column([label("Updated \(timeFormat.string(from: updated)) · refreshes every 5 minutes", font(11), .tertiaryLabelColor)],
+        if checked != .distantPast {
+            menu.addItem(menuItem(column([label("Checked \(asOf(checked)) · checks every 5 minutes", font(11), .tertiaryLabelColor)],
                                          spacing: 0, inset: NSEdgeInsets(top: 0, left: 14, bottom: 6, right: 14))))
         }
         if let system = systemCard(sensors) {
@@ -762,8 +895,12 @@ final class ClaudeCodexBar: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 }
 
+#if USAGE_TESTS
+runUsageTests()
+#else
 signal(SIGPIPE, SIG_IGN)  // a CLI that exits early must not take us down when we write to its stdin
 let app = NSApplication.shared
 let claudeCodexBar = ClaudeCodexBar()
 app.delegate = claudeCodexBar
 app.run()
+#endif
