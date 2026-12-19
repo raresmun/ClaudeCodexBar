@@ -142,17 +142,45 @@ func fetchClaude() throws -> Reading {
 }
 
 /// The CLI's logins: the normal one, and one for every folder ~/.claude-<name> that holds another, made by running
-/// `CLAUDE_CONFIG_DIR=~/.claude-<name> claude` and then /login. The CLI keeps each login's organization in a
-/// .claude.json file, and that ID is all this reads from it.
+/// `CLAUDE_CONFIG_DIR=~/.claude-<name> claude` and then /login. `claude auth status` says which organization each
+/// login belongs to. The organization in .claude.json can name a different account than the login holds, likely
+/// written by Claude desktop's Code sessions, which share ~/.claude.json.
 func claudeLogins() -> [ClaudeLogin] {
     let names = (try? FileManager.default.contentsOfDirectory(atPath: home)) ?? []
     let folders: [String?] = [nil] + names.filter { $0.hasPrefix(".claude-") }.sorted().map { home + "/" + $0 }
     return folders.compactMap { folder -> ClaudeLogin? in
-        guard let data = FileManager.default.contents(atPath: folder.map { $0 + "/.claude.json" } ?? home + "/.claude.json"),
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let organization = (json["oauthAccount"] as? [String: Any])?["organizationUuid"] as? String else { return nil }
-        return (folder, organization.lowercased())
+        guard FileManager.default.fileExists(atPath: folder.map { $0 + "/.claude.json" } ?? home + "/.claude.json"),
+              let organization = claudeLoginOrganization(claudeAuthStatus(folder)) else { return nil }
+        return (folder, organization)
     }
+}
+
+/// `claude auth status --json` gives the organization of the login it holds as storedLoginOrganizationUuid. Its orgId
+/// comes from .claude.json, so a login without the former is left out rather than matched to the wrong account.
+func claudeLoginOrganization(_ status: [String: Any]?) -> String? {
+    guard status?["loggedIn"] as? Bool == true,
+          let organization = status?["storedLoginOrganizationUuid"] as? String else { return nil }
+    return organization.lowercased()
+}
+
+/// Runs `claude auth status --json` for the login in `folder` (nil for the normal one). It prints indented JSON over
+/// several lines, so this reads all of it instead of a line at a time as `ask` does.
+func claudeAuthStatus(_ folder: String?) -> [String: Any]? {
+    guard let path = findTool("claude") else { return nil }
+    let process = Process(), output = Pipe()
+    process.executableURL = URL(fileURLWithPath: path)
+    process.arguments = ["auth", "status", "--json"]
+    process.environment = childEnvironment.merging(folder.map { ["CLAUDE_CONFIG_DIR": $0] } ?? [:]) { $1 }
+    process.currentDirectoryURL = URL(fileURLWithPath: NSTemporaryDirectory())
+    process.standardOutput = output
+    process.standardError = FileHandle.nullDevice
+    guard (try? process.run()) != nil else { return nil }
+    let timeout = DispatchWorkItem { process.terminate() }  // a hung CLI must not block later refreshes
+    DispatchQueue.global().asyncAfter(deadline: .now() + 10, execute: timeout)
+    defer { timeout.cancel() }
+    let data = output.fileHandleForReading.readDataToEndOfFile()
+    process.waitUntilExit()
+    return try? JSONSerialization.jsonObject(with: data) as? [String: Any]
 }
 
 /// Asks `claude`, signed in as `login`, for its limits. A nil login is the normal one when its account can't be read.

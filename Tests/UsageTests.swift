@@ -83,6 +83,10 @@ func runUsageTests() {
         try history([sample(org, 60, 32), partial])
         assert(claudeDesktop(directory: root, now: now)?.organization == other && desktop() == nil,
                "Infer the correct account even when the most recent sample has no weekly number")
+        assert(claudeLoginOrganization(["loggedIn": true, "orgId": org, "storedLoginOrganizationUuid": other.uppercased()]) == other,
+               "A login's own organization, not the one .claude.json names")
+        assert(claudeLoginOrganization(["loggedIn": true, "orgId": org]) == nil, "Unknown login organization")
+        assert(claudeLoginOrganization(["loggedIn": false, "storedLoginOrganizationUuid": org]) == nil, "Signed out")
 
         if let zstd = ["/opt/homebrew/bin/zstd", "/usr/local/bin/zstd"].first(where: fm.isExecutableFile) {
             let process = Process(), input = Pipe(), output = Pipe()
