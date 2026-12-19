@@ -88,6 +88,14 @@ func runUsageTests() {
         assert(claudeLoginOrganization(["loggedIn": true, "orgId": org]) == nil, "Unknown login organization")
         assert(claudeLoginOrganization(["loggedIn": false, "storedLoginOrganizationUuid": org]) == nil, "Signed out")
 
+        let account = "cccccccc-cccc-4ccc-8ccc-cccccccccccc", otherAccount = "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
+        let profiles: [[String: Any]] = [["accountUuid": otherAccount, "organizationUuid": other, "emailAddress": "b@example.com"],
+                                         ["accountUuid": account.uppercased(), "organizationUuid": org, "emailAddress": "a@example.com"]]
+        assert(desktopEmail(account: account, organization: org, profiles: profiles) == "a@example.com", "The desktop account's email")
+        assert(desktopEmail(account: account, organization: other, profiles: profiles) == nil, "Same account, other organization")
+        assert(desktopEmail(account: otherAccount, organization: org, profiles: profiles) == nil, "Same organization, other account")
+        assert(desktopEmail(account: nil, organization: org, profiles: profiles) == nil, "Desktop account unknown")
+
         if let zstd = ["/opt/homebrew/bin/zstd", "/usr/local/bin/zstd"].first(where: fm.isExecutableFile) {
             let process = Process(), input = Pipe(), output = Pipe()
             process.executableURL = URL(fileURLWithPath: zstd)

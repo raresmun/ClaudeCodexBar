@@ -27,6 +27,7 @@ struct Reading {
     var account: String?  // the organization the numbers belong to, when known
     var fromDesktop = false  // read from the Claude desktop app's record instead of asked from the CLI
     var models: [(name: String, week: Window)] = []  // weekly limits for one model, such as Fable, when the service reports them
+    var email: String?  // the Claude desktop account's email, when a claude login's .claude.json records that account
 }
 
 final class Source {
@@ -127,18 +128,30 @@ typealias ClaudeLogin = (folder: String?, organization: String)
 func fetchClaude() throws -> Reading {
     let logins = claudeLogins(), normal = logins.first { $0.folder == nil }
     guard let desktop = claudeDesktop() else { return try askClaude(normal) }
+    var reading: Reading
     if let login = logins.first(where: { $0.organization == desktop.organization }) {
-        do { return try askClaude(login) }
+        do { reading = try askClaude(login) }
         catch {
-            if let reading = desktop.reading { return reading }
-            throw Failure(message: (error as? Failure)?.message ?? error.localizedDescription, discardPrevious: true)
+            guard let recorded = desktop.reading else {
+                throw Failure(message: (error as? Failure)?.message ?? error.localizedDescription, discardPrevious: true)
+            }
+            reading = recorded
         }
+    } else {
+        // Never substitute another account's percentage, even briefly during an account switch.
+        guard let recorded = desktop.reading else {
+            throw Failure(message: "Open Claude’s menu bar icon to load this account’s weekly usage.", discardPrevious: true)
+        }
+        reading = recorded
     }
-    // Never substitute another account's percentage, even briefly during an account switch.
-    guard let reading = desktop.reading else {
-        throw Failure(message: "Open Claude’s menu bar icon to load this account’s weekly usage.", discardPrevious: true)
-    }
+    reading.email = desktopEmail(account: desktop.account, organization: desktop.organization, profiles: claudeProfiles())
     return reading
+}
+
+/// The folders the CLI keeps logins in: nil for the normal one, and every ~/.claude-<name>.
+func claudeFolders() -> [String?] {
+    let names = (try? FileManager.default.contentsOfDirectory(atPath: home)) ?? []
+    return [nil] + names.filter { $0.hasPrefix(".claude-") }.sorted().map { home + "/" + $0 }
 }
 
 /// The CLI's logins: the normal one, and one for every folder ~/.claude-<name> that holds another, made by running
@@ -146,13 +159,30 @@ func fetchClaude() throws -> Reading {
 /// login belongs to. The organization in .claude.json can name a different account than the login holds, likely
 /// written by Claude desktop's Code sessions, which share ~/.claude.json.
 func claudeLogins() -> [ClaudeLogin] {
-    let names = (try? FileManager.default.contentsOfDirectory(atPath: home)) ?? []
-    let folders: [String?] = [nil] + names.filter { $0.hasPrefix(".claude-") }.sorted().map { home + "/" + $0 }
-    return folders.compactMap { folder -> ClaudeLogin? in
-        guard FileManager.default.fileExists(atPath: folder.map { $0 + "/.claude.json" } ?? home + "/.claude.json"),
+    claudeFolders().compactMap { folder -> ClaudeLogin? in
+        guard FileManager.default.fileExists(atPath: (folder ?? home) + "/.claude.json"),
               let organization = claudeLoginOrganization(claudeAuthStatus(folder)) else { return nil }
         return (folder, organization)
     }
+}
+
+/// The account each login's .claude.json records: {"accountUuid", "organizationUuid", "emailAddress", ...}.
+func claudeProfiles() -> [[String: Any]] {
+    claudeFolders().compactMap { folder in
+        guard let data = FileManager.default.contents(atPath: (folder ?? home) + "/.claude.json"),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        return json["oauthAccount"] as? [String: Any]
+    }
+}
+
+/// The email of the account Claude desktop is on. A .claude.json can record another account than its login holds,
+/// but the account, organization and email it records belong together, so one that records the desktop's account in
+/// the desktop's organization names its email. Otherwise nil: no email is better than another account's.
+func desktopEmail(account: String?, organization: String, profiles: [[String: Any]]) -> String? {
+    guard let account else { return nil }
+    return profiles.first {
+        ($0["accountUuid"] as? String)?.lowercased() == account && ($0["organizationUuid"] as? String)?.lowercased() == organization
+    }?["emailAddress"] as? String
 }
 
 /// `claude auth status --json` gives the organization of the login it holds as storedLoginOrganizationUuid. Its orgId
@@ -327,12 +357,13 @@ private func usageBody(_ body: Data, encoding: String?) -> Data? {
 /// Use the active organization even if the tray's last sample predates an account switch.
 /// Older Desktop versions without lastActiveOrgUuid can identify the account from recent history.
 func claudeDesktop(directory: URL = URL(fileURLWithPath: home + "/Library/Application Support/Claude"),
-                   now: Date = Date()) -> (organization: String, reading: Reading?)? {
+                   now: Date = Date()) -> (organization: String, account: String?, reading: Reading?)? {
     func json(_ name: String) -> [String: Any]? {
         guard let data = try? Data(contentsOf: directory.appendingPathComponent(name)) else { return nil }
         return try? JSONSerialization.jsonObject(with: data) as? [String: Any]
     }
-    let active = (json("config.json")?["lastActiveOrgUuid"] as? String)?.lowercased()
+    let config = json("config.json")
+    let active = (config?["lastActiveOrgUuid"] as? String)?.lowercased()
     let samples = json("plan-usage-history.json")?["samples"] as? [[String: Any]] ?? []
     let recent = samples.compactMap { sample -> (org: String, at: Date, usage: [String: Any])? in
         guard let org = (sample["org"] as? String)?.lowercased(), !org.isEmpty,
@@ -350,8 +381,9 @@ func claudeDesktop(directory: URL = URL(fileURLWithPath: home + "/Library/Applic
                        session: session.map { Window(percent: $0, resetsAt: nil) },
                        at: sample.at, account: org, fromDesktop: true)
     }.max { $0.at < $1.at }
-    return (org, desktopUsageCache(directory: directory.appendingPathComponent("Cache/Cache_Data"),
-                                   organization: org, now: now, history: history))
+    return (org, (config?["lastKnownAccountUuid"] as? String)?.lowercased(),
+            desktopUsageCache(directory: directory.appendingPathComponent("Cache/Cache_Data"),
+                              organization: org, now: now, history: history))
 }
 
 func fetchCodex() throws -> Reading {
@@ -700,6 +732,9 @@ func usageCard(_ source: Source) -> NSView {
     var rows = [heading(logo, source.name, "Weekly limit", week.map { "\($0.percent)%" } ?? "–"), levelBar(week?.percent ?? 0, height: 6)]
     if let resets = week?.resetsAt {
         rows.append(label("Resets in \(countdown(to: resets)) · \(resetFormat.string(from: resets))", font(11)))
+    }
+    if let email = source.reading?.email {
+        rows.append(label("Claude Desktop account: \(email)", font(11)))
     }
     if let reading = source.reading, reading.fromDesktop {
         rows.append(label("Claude Desktop · as of \(asOf(reading.at))", font(11)))

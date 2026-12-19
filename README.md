@@ -39,6 +39,7 @@ The menu bar shows the percentage of each weekly limit you've used. Click it for
 <img src="docs/dropdown.png" width="290" alt="The ClaudeCodexBar menu: a Claude card at 78% weekly with a 5-hour session at 23%, and a Codex card at 31% weekly, each with a countdown to its reset">
 
 - a card for each tool with its logo, the weekly percentage and a countdown to the reset
+- on the Claude card, the email of the account Claude desktop is on, when a `claude` login records that account (see [Two Claude accounts](#two-claude-accounts))
 - a panel for the 5-hour session limit when the plan reports it
 - a weekly limit for a single model, such as Fable, in its own panel when Claude reports one. The menu bar shows the overall weekly limit
 - bars that go from green to yellow, orange and red as you get close to the limit
@@ -93,11 +94,13 @@ CLAUDE_CONFIG_DIR=~/.claude-second claude
 
 Any folder named `~/.claude-` followed by a name works. ClaudeCodexBar finds these logins by itself and runs `claude auth status` for each one to tell which account it is for. It doesn't go by the account named in `.claude.json`, which can be a different one than the login is for, likely written by Claude desktop's Code sessions.
 
+The Claude card shows the email of the account Claude desktop is on. It takes it from a `.claude.json` that records exactly that account in that organization, and shows none rather than a guess. If the email is missing for one of your accounts, sign a `~/.claude-` folder in to that account as shown above.
+
 ## Privacy and resources
 
 - **Uses no tokens.** A check is a status request, not a prompt. Claude Code reports $0 and zero tokens for it, and Codex never starts a conversation.
 - **Sends nothing anywhere else.** ClaudeCodexBar makes no network connections itself. Only `claude` and `codex` contact Anthropic and OpenAI, as they do whenever you use them.
-- **Reads local usage data.** Under `~/Library/Application Support/Claude`, the bar uses the active organization ID in `config.json`, the samples in `plan-usage-history.json`, and the usage responses for that organization in `Cache/Cache_Data`. It computes the exact filenames from known usage URLs. It never searches through other cached pages or uses cookies. It also asks `claude auth status` which organization each Claude Code login is for and keeps only that ID.
+- **Reads local usage data.** Under `~/Library/Application Support/Claude`, the bar uses the active organization and account IDs in `config.json`, the samples in `plan-usage-history.json`, and the usage responses for that organization in `Cache/Cache_Data`. It computes the exact filenames from known usage URLs. It never searches through other cached pages or uses cookies. It also asks `claude auth status` which organization each Claude Code login is for, and reads the account, organization and email each login's `.claude.json` records, to show the Claude desktop account's email in the menu.
 - **Reads the Mac's own readings.** The CPU temperature, the memory in use and, when you open the menu, the names and memory use of your running apps. None of it is stored or sent anywhere.
 - **Leaves your setup alone.** The Claude check saves no session, doesn't start your hooks, plugins or MCP servers, and turns off Claude Code's update checks and telemetry for that run. Codex updates its own logs and caches, as it does every time it starts.
 - **Light.** About 15 MB of memory until you first open the menu, and about 25 MB after that. Each usage check briefly runs `codex` (about 80 MB), `claude auth status` for each Claude Code login (a tenth of a second) and, unless the number comes from Claude desktop, `claude` (about 200 MB), usually for 1–3 seconds. Everything stops while the display is asleep.
